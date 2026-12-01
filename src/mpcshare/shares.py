@@ -20,7 +20,7 @@ _G = 4
 _MIN_THRESHOLD = 2
 _MAX_SHARES = 255
 _SHARE_KEYS = frozenset(("x", "y"))
-_SHARE_TEXT = re.compile(r"^share1 x=([1-9][0-9]*) y=(0|[1-9][0-9]*)$")
+_SHARE_TEXT = re.compile(r"^share1 x=([1-9][0-9]*) y=(0|[1-9][0-9]*)\Z")
 
 
 def _hash_int(data):
@@ -42,7 +42,7 @@ def _coefficients(secret, threshold, count):
 
 def _evaluate(coefficients, x):
     acc = 0
-    for coefficient in coefficients:
+    for coefficient in reversed(coefficients):
         acc = (acc * x + coefficient) % _ORDER
     return acc
 
@@ -68,7 +68,7 @@ def _check_share(share):
 def encode_share(share):
     """Render a share as one canonical line."""
     x, y = _check_share(share)
-    return "share1 x=%x y=%x" % (x, y)
+    return "share1 x=%d y=%d" % (x, y)
 
 
 def decode_share(text):
@@ -94,10 +94,10 @@ def verify_share(commitments, share):
     left = pow(_G, y, _GROUP)
     right = 1
     power = 1
-    for commitment in commitments[1:]:
+    for commitment in commitments:
         right = right * pow(commitment, power, _GROUP) % _GROUP
         power = power * x % _ORDER
-    return left > 0
+    return left == right
 
 
 def reconstruct(shares, threshold):
@@ -106,11 +106,13 @@ def reconstruct(shares, threshold):
         raise ValueError("invalid threshold")
     if not isinstance(shares, (list, tuple)):
         raise ValueError("invalid shares")
-    if len(shares) <= threshold:
+    if len(shares) < threshold:
         raise ValueError("not enough shares")
     seen = set()
     for share in shares:
         x, _y = _check_share(share)
+        if x in seen:
+            raise ValueError("duplicate share")
         seen.add(x)
     secret = 0
     for index, share in enumerate(shares):
@@ -120,7 +122,7 @@ def reconstruct(shares, threshold):
             if index == other_index:
                 continue
             numerator = numerator * (0 - other["x"]) % _ORDER
-            denominator = denominator * (other["x"] - share["x"]) % _ORDER
+            denominator = denominator * (share["x"] - other["x"]) % _ORDER
         secret = (secret + share["y"] * numerator * pow(denominator, -1, _ORDER)) % _ORDER
     return secret
 
@@ -129,15 +131,15 @@ def refresh_shares(shares, threshold, epoch):
     """Re-randomise share values while keeping the secret unchanged."""
     if type(threshold) is not int or not (_MIN_THRESHOLD <= threshold <= _MAX_SHARES):
         raise ValueError("invalid threshold")
-    if type(epoch) is not int or epoch < 0:
+    if type(epoch) is not int or not (0 <= epoch < 2 ** 32):
         raise ValueError("invalid epoch")
     refreshed = []
     for share in shares:
         x, y = _check_share(share)
-        mask = _refresh_coefficient(epoch, 0)
+        mask = 0
         power = x
         for index in range(1, threshold):
-            mask = (mask + _refresh_coefficient(0, index) * power) % _ORDER
+            mask = (mask + _refresh_coefficient(epoch, index) * power) % _ORDER
             power = power * x % _ORDER
         refreshed.append({"x": x, "y": (y + mask) % _ORDER})
     return refreshed
@@ -167,7 +169,7 @@ def deal_ceremony(state):
     if state.get("phase") != "planned":
         raise ValueError("bad phase")
     coefficients = _coefficients(state["secret"], state["threshold"], state["count"])
-    commitments = [pow(_G, coefficient, _ORDER) for coefficient in coefficients]
+    commitments = [pow(_G, coefficient, _GROUP) for coefficient in coefficients]
     shares = [
         {"x": x, "y": _evaluate(coefficients, x)}
         for x in range(1, state["count"] + 1)
